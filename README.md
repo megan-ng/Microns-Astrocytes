@@ -10,7 +10,8 @@ This repository contains reusable functions and example scripts for retrieving, 
 Microns-Astrocytes/
 │
 ├── microns_astro/      # The library: import and reuse these functions
-├── examples/           # Runnable scripts showing how to use the library│
+├── examples/           # Runnable scripts showing how to use the library
+├── docs/               # Documentation on how to use library
 ├── pyproject.toml      # Package definition and dependencies
 ├── requirements.txt    # Pinned snapshot of one working environment
 ├── .gitignore          # Files and directories excluded from Git
