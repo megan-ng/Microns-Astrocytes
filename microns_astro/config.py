@@ -54,9 +54,6 @@ class Config:
 
     log_every_tile: bool = True
 
-    # --- 3D screening viewer ---
-    view_mesh_lod: int | None = 3  # mesh detail for display (higher = coarser)
-
     # --- derived paths (computed, never created here) ---
     @property
     def id_cache_dir(self) -> str:
