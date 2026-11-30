@@ -32,7 +32,7 @@ subvol_size = np.array(cfg.subvolume_size)
 # obtain subvolume just off centre of the astrocyte bounding box, but still fully contained within it
 subvol_min = np.array([np.clip((mins[i] + maxs[i]) // 2 - subvol_size[i] // 2, mins[i], maxs[i] - subvol_size[i]) for i in range(3)])
 subvol_max = subvol_min + subvol_size
-subvol_bbox = (tuple(subvol_min), tuple(subvol_max))
+print(f"Subvolume size: {subvol_size}, min: {subvol_min}, max: {subvol_max}")
 
 # --- extract the subvolume from the image and segmentation volumes
 img = img_vol[subvol_min[0]:subvol_max[0], subvol_min[1]:subvol_max[1], subvol_min[2]:subvol_max[2]]
