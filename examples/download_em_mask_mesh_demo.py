@@ -29,7 +29,8 @@ print(f"Astrocyte {cfg.astro_id} bounding box: {astro_bbox}")
 
 # --- define subvolume size and position within the astrocyte bounding box
 subvol_size = np.array(cfg.subvolume_size)
-subvol_min = np.array([90385, 85860, 21890])  # example starting point within the astrocyte bounding box])
+# obtain subvolume just off centre of the astrocyte bounding box, but still fully contained within it
+subvol_min = np.array([np.clip((mins[i] + maxs[i]) // 2 - subvol_size[i] // 2, mins[i], maxs[i] - subvol_size[i]) for i in range(3)])
 subvol_max = subvol_min + subvol_size
 subvol_bbox = (tuple(subvol_min), tuple(subvol_max))
 
@@ -58,11 +59,17 @@ faces = mesh.faces
 padded_faces = np.concatenate([np.full((faces.shape[0], 1), 3), faces], axis=1)
 mesh_poly = pv.PolyData(vertices, faces=padded_faces)
 
-# plot mesh
+# plot mesh and bounding box
 plotter = pv.Plotter()
 plotter.add_mesh(
     mesh_poly,
     color="lightblue",
     show_edges=False
 )
+
+res = np.array(seg_vol.meta.resolution(cfg.mip))        # nm per voxel, e.g. (4, 4, 40) at mip 0
+lo, hi = subvol_min * res, subvol_max * res             # voxels -> nm, like the mesh
+box = pv.Box(bounds=(lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]))
+plotter.add_mesh(box, style="wireframe", color="red", line_width=3)
+
 plotter.show()
