@@ -1,7 +1,11 @@
 # Generated data
 astro_subvols/
 cache/
+output/
 outputs/
+
+# Python packaging
+*.egg-info/
 
 # Python
 __pycache__/
