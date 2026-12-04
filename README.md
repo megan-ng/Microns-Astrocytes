@@ -1,8 +1,6 @@
 # MICrONS Astrocytes
 
-A Python toolkit for working with astrocyte data from the MICrONS dataset.
-
-This repository contains reusable functions and example scripts for retrieving, processing, and analyzing MICrONS electron microscopy (EM) data and astrocyte segmentations. It supports the extraction of image subvolumes, generation of segmentation masks, 3D screening of an astrocyte to choose a region of interest, and downstream analysis of astrocyte morphology and relationships with other cells.
+A Python toolkit for working with astrocyte data from the MICrONS dataset. This repository contains reusable functions and example scripts for downloading MICrONS electron microscopy (EM) data and astrocyte segmentations, and visualizing astrocyte meshes.
 
 ## Repository Structure
 
