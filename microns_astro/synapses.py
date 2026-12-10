@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections import Counter
 from typing import Any
 
 import numpy as np
@@ -195,6 +196,15 @@ def _query_cache_path(output_dir: str, cfg: Any, table_name: str,
     )
 
 
+def _as_valid_root_id(value: Any) -> int | None:
+    """Normalize a root ID for profiling and repetition counts."""
+    try:
+        root_id = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return root_id if root_id != 0 else None
+
+
 def generate_candidate_dataframes(
     client: Any,
     seg_vol: Any,
@@ -212,7 +222,8 @@ def generate_candidate_dataframes(
     ``query_cache_distance_nm`` sets the extent of the spatial query/cache.
     Set it to the largest candidate distance you expect to test, then smaller
     ``contact_candidate_distance_nm`` values filter the cached rows locally.
-    Returns ``(summary_df, vertices_df)``.
+    Mesh profiling reports every pre/post request's latency and returned array
+    sizes, plus per-side totals and repeated root IDs.
     """
     if cfg.astro_id is None:
         raise ValueError("Set cfg.astro_id to one astrocyte before running")
@@ -231,11 +242,11 @@ def generate_candidate_dataframes(
     os.makedirs(output_dir, exist_ok=True)
     mesh_cache_dir = os.path.join(output_dir, "local_meshes")
     os.makedirs(mesh_cache_dir, exist_ok=True)
-    timings = {"query": 0.0, "mesh_fetch": 0.0, "distance": 0.0,
-               "archive_write": 0.0, "csv_write": 0.0}
+    timings = {"query": 0.0, "mesh_fetch": 0.0, "mesh_select": 0.0,
+               "distance": 0.0, "archive_write": 0.0, "csv_write": 0.0}
+    fetch_profiles: dict[str, list[dict[str, Any]]] = {"pre": [], "post": []}
 
     astro_vertices_nm, astro_faces = load_astrocyte_mesh(seg_vol, cfg)
-    # Build once and reuse for every synapse and both neuron sides.
     distance_query = SurfaceDistanceQuery(astro_vertices_nm, astro_faces)
     _, _, astro_vertices_vox = fetch_mesh_bbox_fast(seg_vol, cfg, cfg.astro_id)
     voxel_resolution_nm = np.asarray(seg_vol.meta.resolution(cfg.mip), dtype=float)
@@ -313,11 +324,38 @@ def generate_candidate_dataframes(
 
         side_data: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray] | None] = {}
         all_selected_vertices = []
-        fetch_started = time.perf_counter()
         for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
+            raw_root_id = synapse.get(root_col)
+            root_id = _as_valid_root_id(raw_root_id)
+            fetch_started = time.perf_counter()
             mesh_data = fetch_mesh_in_box(
-                seg_vol, synapse.get(root_col), bbox_nm, voxel_resolution_nm
+                seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm
             )
+            fetch_elapsed = time.perf_counter() - fetch_started
+            timings["mesh_fetch"] += fetch_elapsed
+
+            profile: dict[str, Any] = {
+                "root_id": root_id,
+                "seconds": fetch_elapsed,
+                "synapse_id": synapse_id,
+                "vertices": 0,
+                "faces": 0,
+                "array_bytes": 0,
+                "status": "unavailable_or_invalid",
+            }
+            if mesh_data is not None:
+                profile["vertices"] = int(len(mesh_data[0]))
+                profile["faces"] = int(len(mesh_data[1]))
+                profile["array_bytes"] = int(mesh_data[0].nbytes + mesh_data[1].nbytes)
+                profile["status"] = "ok"
+            fetch_profiles[side].append(profile)
+            print(
+                f"[mesh-fetch] synapse={synapse_id} side={side} root={root_id} "
+                f"bbox_nm={2 * radius_nm:g}^3 elapsed={fetch_elapsed:.3f}s "
+                f"status={profile['status']} vertices={profile['vertices']:,} "
+                f"faces={profile['faces']:,} arrays={profile['array_bytes']:,}B"
+            )
+
             if mesh_data is None:
                 side_data[side] = None
                 summary[f"{side}_status"] = "mesh unavailable or empty"
@@ -326,16 +364,18 @@ def generate_candidate_dataframes(
                 archive[f"{side}_selected_vertex_indices"] = np.empty(0, dtype=np.int64)
                 archive[f"{side}_selected_distances_nm"] = np.empty(0, dtype=np.float32)
                 continue
+
             mesh_vertices_nm, mesh_faces = mesh_data
+            selection_started = time.perf_counter()
             inside = np.all((mesh_vertices_nm >= bbox_nm[0]) &
                             (mesh_vertices_nm <= bbox_nm[1]), axis=1)
             selected_indices = np.flatnonzero(inside)
+            timings["mesh_select"] += time.perf_counter() - selection_started
             side_data[side] = (mesh_vertices_nm, mesh_faces, selected_indices)
             all_selected_vertices.append(mesh_vertices_nm[selected_indices])
             archive[f"{side}_vertices_nm"] = mesh_vertices_nm
             archive[f"{side}_faces"] = mesh_faces
             archive[f"{side}_selected_vertex_indices"] = selected_indices.astype(np.int64)
-        timings["mesh_fetch"] += time.perf_counter() - fetch_started
 
         distance_started = time.perf_counter()
         if all_selected_vertices:
@@ -380,6 +420,24 @@ def generate_candidate_dataframes(
         summaries.append(summary)
         print(f"[{row_index + 1}/{len(candidates)}] Synapse {synapse_id}: "
               f"pre={summary['pre_status']}, post={summary['post_status']}")
+
+    for side, profiles in fetch_profiles.items():
+        durations = np.asarray([item["seconds"] for item in profiles], dtype=float)
+        valid_roots = [item["root_id"] for item in profiles if item["root_id"] is not None]
+        root_counts = Counter(valid_roots)
+        repeated = {root: count for root, count in root_counts.items() if count > 1}
+        successful = [item for item in profiles if item["status"] == "ok"]
+        total_bytes = sum(item["array_bytes"] for item in profiles)
+        if len(durations):
+            print(
+                f"[mesh-fetch-summary] side={side} requests={len(profiles)} "
+                f"ok={len(successful)} time={durations.sum():.2f}s "
+                f"median={np.median(durations):.3f}s max={durations.max():.3f}s "
+                f"vertices={sum(item['vertices'] for item in profiles):,} "
+                f"faces={sum(item['faces'] for item in profiles):,} "
+                f"arrays={total_bytes:,}B unique_roots={len(root_counts)} "
+                f"repeated_roots={repeated}"
+            )
 
     summary_df = pd.DataFrame(summaries)
     vertices_df = pd.DataFrame(vertex_rows, columns=[
