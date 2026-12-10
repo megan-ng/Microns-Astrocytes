@@ -14,6 +14,9 @@ MAX_SYNAPSES = 10
 SYNAPSE_TABLE = "synapses_pni_2"
 USE_QUERY_CACHE = True
 MESH_FETCH_WORKERS = 2
+# This mesh layer uses variable layered Draco meshes, for which CloudVolume
+# does not support chunk-boundary deduplication and otherwise emits a warning.
+MESH_DEDUPLICATE_CHUNK_BOUNDARIES = False
 
 
 def main():
@@ -37,6 +40,7 @@ def main():
         max_synapses=MAX_SYNAPSES,
         table_name=SYNAPSE_TABLE,
         mesh_fetch_workers=MESH_FETCH_WORKERS,
+        deduplicate_chunk_boundaries=MESH_DEDUPLICATE_CHUNK_BOUNDARIES,
     )
 
 
