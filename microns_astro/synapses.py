@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -30,14 +31,12 @@ POSITION_COLUMNS = (
 
 
 def _regular_mesh(vertices: np.ndarray, faces: np.ndarray) -> pv.PolyData:
-    """Construct PyVista PolyData from CloudVolume triangle mesh arrays."""
     return pv.PolyData.from_regular_faces(
         np.asarray(vertices, dtype=float), np.asarray(faces, dtype=np.int64)
     )
 
 
 def load_astrocyte_mesh(seg_vol: Any, cfg: Any):
-    """Get (vertices_nm, faces) using the repo's versioned view-mesh cache."""
     fetch_mesh_bbox_fast(seg_vol, cfg, cfg.astro_id)
     cached = get_view_mesh(seg_vol, cfg, cfg.astro_id)
     if cached is None:
@@ -57,7 +56,6 @@ def query_candidate_synapses(
     contact_candidate_distance_nm: float,
     table_name: str = "synapses_pni_2",
 ) -> pd.DataFrame:
-    """Query table in an expanded astrocyte bbox and vertex-distance filter it."""
     if contact_candidate_distance_nm <= 0:
         raise ValueError("contact_candidate_distance_nm must be positive")
 
@@ -66,6 +64,7 @@ def query_candidate_synapses(
     )
     bbox_min_nm = astro_vertices_nm.min(axis=0) - contact_candidate_distance_nm
     bbox_max_nm = astro_vertices_nm.max(axis=0) + contact_candidate_distance_nm
+
     metadata = client.materialize.get_table_metadata(
         table_name, version=cfg.datastack_version
     )
@@ -111,13 +110,13 @@ def query_candidate_synapses(
 
 def fetch_mesh_in_box(seg_vol: Any, root_id: Any, bbox_nm: np.ndarray,
                       voxel_resolution_nm: np.ndarray):
-    """Fetch one neuron mesh near a synapse; return vertices_nm, faces or None."""
     try:
         root_id = int(root_id)
     except (TypeError, ValueError, OverflowError):
         return None
     if root_id == 0:
         return None
+
     bbox_vox_min = np.floor(bbox_nm[0] / voxel_resolution_nm).astype(np.int64)
     bbox_vox_max = np.ceil(bbox_nm[1] / voxel_resolution_nm).astype(np.int64)
     cloud_bbox = bbox_vox_min.tolist() + bbox_vox_max.tolist()
@@ -149,7 +148,6 @@ class SurfaceDistanceQuery:
         self._implicit_distance.SetInput(surface)
 
     def distances(self, points_nm: np.ndarray) -> np.ndarray:
-        """Return unsigned nearest-surface distances in nanometers."""
         points_nm = np.asarray(points_nm, dtype=float)
         if points_nm.size == 0:
             return np.empty(0, dtype=float)
@@ -168,7 +166,6 @@ def vertex_to_surface_distances_nm(
     surface_vertices_nm: np.ndarray,
     surface_faces: np.ndarray,
 ) -> np.ndarray:
-    """Convenience wrapper for a one-off point-to-surface distance query."""
     points_nm = np.asarray(points_nm, dtype=float)
     if not len(points_nm):
         return np.empty(0, dtype=float)
@@ -185,7 +182,6 @@ def _clean_id(value: Any) -> str:
 
 def _query_cache_path(output_dir: str, cfg: Any, table_name: str,
                       query_distance_nm: float) -> str:
-    """Stable path for a broad synapse query result cache."""
     safe_table = "".join(c if c.isalnum() or c in "-_" else "_" for c in table_name)
     radius_tag = format(float(query_distance_nm), ".8g").replace(".", "p")
     return os.path.join(
@@ -197,7 +193,6 @@ def _query_cache_path(output_dir: str, cfg: Any, table_name: str,
 
 
 def _as_valid_root_id(value: Any) -> int | None:
-    """Normalize a root ID for profiling and repetition counts."""
     try:
         root_id = int(value)
     except (TypeError, ValueError, OverflowError):
@@ -216,19 +211,19 @@ def generate_candidate_dataframes(
     table_name: str = "synapses_pni_2",
     query_cache_distance_nm: float | None = None,
     use_query_cache: bool = True,
+    mesh_fetch_workers: int = 2,
 ):
-    """Generate and save summary and per-vertex CSV data for one astrocyte.
+    """Generate candidate data, profiling and optionally parallelizing fetches.
 
-    ``query_cache_distance_nm`` sets the extent of the spatial query/cache.
-    Set it to the largest candidate distance you expect to test, then smaller
-    ``contact_candidate_distance_nm`` values filter the cached rows locally.
-    Mesh profiling reports every pre/post request's latency and returned array
-    sizes, plus per-side totals and repeated root IDs.
+    ``mesh_fetch_workers=2`` is the initial controlled concurrency experiment.
+    Set it to 1 for the sequential baseline.
     """
     if cfg.astro_id is None:
         raise ValueError("Set cfg.astro_id to one astrocyte before running")
     if radius_nm <= 0 or contact_candidate_distance_nm <= 0:
         raise ValueError("radius_nm and contact_candidate_distance_nm must be positive")
+    if mesh_fetch_workers < 1:
+        raise ValueError("mesh_fetch_workers must be positive")
     if query_cache_distance_nm is None:
         query_cache_distance_nm = contact_candidate_distance_nm
     if query_cache_distance_nm < contact_candidate_distance_nm:
@@ -324,33 +319,68 @@ def generate_candidate_dataframes(
 
         side_data: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray] | None] = {}
         all_selected_vertices = []
+
+        # Fetch pre and post concurrently for this synapse. Worker count is bounded;
+        # this is intentionally only a two-request experiment, not cross-synapse fanout.
+        fetch_jobs = []
         for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
             raw_root_id = synapse.get(root_col)
-            root_id = _as_valid_root_id(raw_root_id)
-            fetch_started = time.perf_counter()
-            mesh_data = fetch_mesh_in_box(
-                seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm
-            )
-            fetch_elapsed = time.perf_counter() - fetch_started
-            timings["mesh_fetch"] += fetch_elapsed
+            fetch_jobs.append((side, root_col, raw_root_id))
 
-            profile: dict[str, Any] = {
-                "root_id": root_id,
-                "seconds": fetch_elapsed,
-                "synapse_id": synapse_id,
-                "vertices": 0,
-                "faces": 0,
-                "array_bytes": 0,
-                "status": "unavailable_or_invalid",
-            }
-            if mesh_data is not None:
-                profile["vertices"] = int(len(mesh_data[0]))
-                profile["faces"] = int(len(mesh_data[1]))
-                profile["array_bytes"] = int(mesh_data[0].nbytes + mesh_data[1].nbytes)
-                profile["status"] = "ok"
+        pair_fetch_started = time.perf_counter()
+        fetch_results: dict[str, tuple[Any, float, dict[str, Any]]] = {}
+        if mesh_fetch_workers == 1:
+            for side, root_col, raw_root_id in fetch_jobs:
+                fetch_started = time.perf_counter()
+                mesh_data = fetch_mesh_in_box(
+                    seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm
+                )
+                elapsed = time.perf_counter() - fetch_started
+                root_id = _as_valid_root_id(raw_root_id)
+                profile = {
+                    "root_id": root_id,
+                    "seconds": elapsed,
+                    "synapse_id": synapse_id,
+                    "vertices": int(len(mesh_data[0])) if mesh_data is not None else 0,
+                    "faces": int(len(mesh_data[1])) if mesh_data is not None else 0,
+                    "array_bytes": int(mesh_data[0].nbytes + mesh_data[1].nbytes)
+                    if mesh_data is not None else 0,
+                    "status": "ok" if mesh_data is not None else "unavailable_or_invalid",
+                }
+                fetch_results[side] = (mesh_data, elapsed, profile)
+        else:
+            def fetch_side(job):
+                side, root_col, raw_root_id = job
+                fetch_started = time.perf_counter()
+                mesh_data = fetch_mesh_in_box(
+                    seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm
+                )
+                elapsed = time.perf_counter() - fetch_started
+                root_id = _as_valid_root_id(raw_root_id)
+                profile = {
+                    "root_id": root_id,
+                    "seconds": elapsed,
+                    "synapse_id": synapse_id,
+                    "vertices": int(len(mesh_data[0])) if mesh_data is not None else 0,
+                    "faces": int(len(mesh_data[1])) if mesh_data is not None else 0,
+                    "array_bytes": int(mesh_data[0].nbytes + mesh_data[1].nbytes)
+                    if mesh_data is not None else 0,
+                    "status": "ok" if mesh_data is not None else "unavailable_or_invalid",
+                }
+                return side, mesh_data, elapsed, profile
+
+            with ThreadPoolExecutor(max_workers=mesh_fetch_workers) as executor:
+                for side, mesh_data, elapsed, profile in executor.map(fetch_side, fetch_jobs):
+                    fetch_results[side] = (mesh_data, elapsed, profile)
+
+        pair_elapsed = time.perf_counter() - pair_fetch_started
+        timings["mesh_fetch"] += pair_elapsed
+
+        for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
+            mesh_data, fetch_elapsed, profile = fetch_results[side]
             fetch_profiles[side].append(profile)
             print(
-                f"[mesh-fetch] synapse={synapse_id} side={side} root={root_id} "
+                f"[mesh-fetch] synapse={synapse_id} side={side} root={profile['root_id']} "
                 f"bbox_nm={2 * radius_nm:g}^3 elapsed={fetch_elapsed:.3f}s "
                 f"status={profile['status']} vertices={profile['vertices']:,} "
                 f"faces={profile['faces']:,} arrays={profile['array_bytes']:,}B"
@@ -376,6 +406,9 @@ def generate_candidate_dataframes(
             archive[f"{side}_vertices_nm"] = mesh_vertices_nm
             archive[f"{side}_faces"] = mesh_faces
             archive[f"{side}_selected_vertex_indices"] = selected_indices.astype(np.int64)
+
+        print(f"[mesh-fetch-pair] synapse={synapse_id} workers={mesh_fetch_workers} "
+              f"elapsed={pair_elapsed:.3f}s")
 
         distance_started = time.perf_counter()
         if all_selected_vertices:
@@ -430,8 +463,8 @@ def generate_candidate_dataframes(
         total_bytes = sum(item["array_bytes"] for item in profiles)
         if len(durations):
             print(
-                f"[mesh-fetch-summary] side={side} requests={len(profiles)} "
-                f"ok={len(successful)} time={durations.sum():.2f}s "
+                f"[mesh-fetch-summary] workers={mesh_fetch_workers} side={side} "
+                f"requests={len(profiles)} ok={len(successful)} time={durations.sum():.2f}s "
                 f"median={np.median(durations):.3f}s max={durations.max():.3f}s "
                 f"vertices={sum(item['vertices'] for item in profiles):,} "
                 f"faces={sum(item['faces'] for item in profiles):,} "
@@ -460,10 +493,8 @@ def generate_candidate_dataframes(
 
 
 def load_astrocyte_mesh_for_visualization(seg_vol: Any, cfg: Any):
-    """Public wrapper used by the example visualizer."""
     return load_astrocyte_mesh(seg_vol, cfg)
 
 
 def pyvista_mesh(vertices_nm: np.ndarray, faces: np.ndarray) -> pv.PolyData:
-    """Public helper for creating a display mesh from saved arrays."""
     return _regular_mesh(vertices_nm, faces)
