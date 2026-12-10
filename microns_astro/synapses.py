@@ -11,7 +11,6 @@ from __future__ import annotations
 import os
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -31,12 +30,14 @@ POSITION_COLUMNS = (
 
 
 def _regular_mesh(vertices: np.ndarray, faces: np.ndarray) -> pv.PolyData:
+    """Construct PyVista PolyData from CloudVolume triangle mesh arrays."""
     return pv.PolyData.from_regular_faces(
         np.asarray(vertices, dtype=float), np.asarray(faces, dtype=np.int64)
     )
 
 
 def load_astrocyte_mesh(seg_vol: Any, cfg: Any):
+    """Get (vertices_nm, faces) using the repo's versioned view-mesh cache."""
     fetch_mesh_bbox_fast(seg_vol, cfg, cfg.astro_id)
     cached = get_view_mesh(seg_vol, cfg, cfg.astro_id)
     if cached is None:
@@ -56,6 +57,7 @@ def query_candidate_synapses(
     contact_candidate_distance_nm: float,
     table_name: str = "synapses_pni_2",
 ) -> pd.DataFrame:
+    """Query table in an expanded astrocyte bbox and vertex-distance filter it."""
     if contact_candidate_distance_nm <= 0:
         raise ValueError("contact_candidate_distance_nm must be positive")
 
@@ -107,8 +109,19 @@ def query_candidate_synapses(
     return synapses.loc[np.isfinite(distances)].reset_index(drop=True)
 
 
-def fetch_mesh_in_box(seg_vol: Any, root_id: Any, bbox_nm: np.ndarray,
-                      voxel_resolution_nm: np.ndarray):
+def fetch_mesh_in_box(
+    seg_vol: Any,
+    root_id: Any,
+    bbox_nm: np.ndarray,
+    voxel_resolution_nm: np.ndarray,
+    deduplicate_chunk_boundaries: bool = False,
+):
+    """Fetch one neuron mesh near a synapse.
+
+    ``deduplicate_chunk_boundaries=False`` avoids CloudVolume's warning for
+    variable layered Draco meshes, where boundary deduplication is unsupported.
+    Set it to True to request the default deduplication behavior instead.
+    """
     try:
         root_id = int(root_id)
     except (TypeError, ValueError, OverflowError):
@@ -120,7 +133,12 @@ def fetch_mesh_in_box(seg_vol: Any, root_id: Any, bbox_nm: np.ndarray,
     bbox_vox_max = np.ceil(bbox_nm[1] / voxel_resolution_nm).astype(np.int64)
     cloud_bbox = bbox_vox_min.tolist() + bbox_vox_max.tolist()
     try:
-        mesh = seg_vol.mesh.get(root_id, bounding_box=cloud_bbox, fuse=True)
+        mesh = seg_vol.mesh.get(
+            root_id,
+            bounding_box=cloud_bbox,
+            fuse=True,
+            deduplicate_chunk_boundaries=deduplicate_chunk_boundaries,
+        )
         if isinstance(mesh, dict):
             mesh = mesh.get(root_id)
     except Exception as exc:
@@ -147,6 +165,7 @@ class SurfaceDistanceQuery:
         self._implicit_distance.SetInput(surface)
 
     def distances(self, points_nm: np.ndarray) -> np.ndarray:
+        """Return unsigned nearest-surface distances in nanometers."""
         points_nm = np.asarray(points_nm, dtype=float)
         if points_nm.size == 0:
             return np.empty(0, dtype=float)
@@ -165,6 +184,7 @@ def vertex_to_surface_distances_nm(
     surface_vertices_nm: np.ndarray,
     surface_faces: np.ndarray,
 ) -> np.ndarray:
+    """Convenience wrapper for a one-off point-to-surface distance query."""
     points_nm = np.asarray(points_nm, dtype=float)
     if not len(points_nm):
         return np.empty(0, dtype=float)
@@ -181,6 +201,7 @@ def _clean_id(value: Any) -> str:
 
 def _query_cache_path(output_dir: str, cfg: Any, table_name: str,
                       query_distance_nm: float) -> str:
+    """Stable path for a broad synapse query result cache."""
     safe_table = "".join(c if c.isalnum() or c in "-_" else "_" for c in table_name)
     radius_tag = format(float(query_distance_nm), ".8g").replace(".", "p")
     return os.path.join(
@@ -192,6 +213,7 @@ def _query_cache_path(output_dir: str, cfg: Any, table_name: str,
 
 
 def _as_valid_root_id(value: Any) -> int | None:
+    """Normalize a root ID for profiling and repetition counts."""
     try:
         root_id = int(value)
     except (TypeError, ValueError, OverflowError):
@@ -211,11 +233,14 @@ def generate_candidate_dataframes(
     query_cache_distance_nm: float | None = None,
     use_query_cache: bool = True,
     mesh_fetch_workers: int = 2,
+    deduplicate_chunk_boundaries: bool = False,
 ):
-    """Generate candidate data, profiling and optionally parallelizing fetches.
+    """Generate and save candidate data for one astrocyte.
 
-    ``mesh_fetch_workers=2`` is the initial controlled concurrency experiment.
-    Set it to 1 for the sequential baseline.
+    ``query_cache_distance_nm`` sets the extent of the query cache.
+    ``mesh_fetch_workers`` controls the bounded pre/post fetch experiment.
+    ``deduplicate_chunk_boundaries=False`` suppresses CloudVolume's warning
+    for variable layered Draco meshes, for which deduplication is unsupported.
     """
     if cfg.astro_id is None:
         raise ValueError("Set cfg.astro_id to one astrocyte before running")
@@ -327,8 +352,7 @@ def generate_candidate_dataframes(
         all_selected_vertices = []
         fetch_jobs = []
         for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
-            raw_root_id = synapse.get(root_col)
-            fetch_jobs.append((side, root_col, raw_root_id))
+            fetch_jobs.append((side, root_col, synapse.get(root_col)))
 
         pair_fetch_started = time.perf_counter()
         fetch_results: dict[str, tuple[Any, float, dict[str, Any]]] = {}
@@ -336,7 +360,8 @@ def generate_candidate_dataframes(
             for side, root_col, raw_root_id in fetch_jobs:
                 fetch_started = time.perf_counter()
                 mesh_data = fetch_mesh_in_box(
-                    seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm
+                    seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm,
+                    deduplicate_chunk_boundaries=deduplicate_chunk_boundaries,
                 )
                 elapsed = time.perf_counter() - fetch_started
                 root_id = _as_valid_root_id(raw_root_id)
@@ -356,7 +381,8 @@ def generate_candidate_dataframes(
                 side, root_col, raw_root_id = job
                 fetch_started = time.perf_counter()
                 mesh_data = fetch_mesh_in_box(
-                    seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm
+                    seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm,
+                    deduplicate_chunk_boundaries=deduplicate_chunk_boundaries,
                 )
                 elapsed = time.perf_counter() - fetch_started
                 root_id = _as_valid_root_id(raw_root_id)
@@ -372,6 +398,7 @@ def generate_candidate_dataframes(
                 }
                 return side, mesh_data, elapsed, profile
 
+            from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=mesh_fetch_workers) as executor:
                 for side, mesh_data, elapsed, profile in executor.map(fetch_side, fetch_jobs):
                     fetch_results[side] = (mesh_data, elapsed, profile)
@@ -499,8 +526,10 @@ def generate_candidate_dataframes(
 
 
 def load_astrocyte_mesh_for_visualization(seg_vol: Any, cfg: Any):
+    """Public wrapper used by the example visualizer."""
     return load_astrocyte_mesh(seg_vol, cfg)
 
 
 def pyvista_mesh(vertices_nm: np.ndarray, faces: np.ndarray) -> pv.PolyData:
+    """Public helper for creating a display mesh from saved arrays."""
     return _regular_mesh(vertices_nm, faces)
