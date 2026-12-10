@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -120,7 +121,6 @@ def fetch_mesh_in_box(
 
     ``deduplicate_chunk_boundaries=False`` avoids CloudVolume's warning for
     variable layered Draco meshes, where boundary deduplication is unsupported.
-    Set it to True to request the default deduplication behavior instead.
     """
     try:
         root_id = int(root_id)
@@ -221,6 +221,63 @@ def _as_valid_root_id(value: Any) -> int | None:
     return root_id if root_id != 0 else None
 
 
+def _restore_checkpoint(
+    mesh_file: str,
+    position_nm: np.ndarray,
+    bbox_nm: np.ndarray,
+    summary: dict[str, Any],
+    row_index: int,
+    synapse_id: str,
+    synapse: pd.Series,
+    vertex_rows: list[dict[str, Any]],
+) -> bool:
+    """Restore a completed synapse archive if its geometry matches this run."""
+    try:
+        with np.load(mesh_file, allow_pickle=False) as archive:
+            if not np.array_equal(archive["synapse_position_nm"], position_nm):
+                return False
+            if not np.array_equal(archive["bbox_nm"], bbox_nm):
+                return False
+
+            restored_rows: list[dict[str, Any]] = []
+            for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
+                vertices = np.asarray(archive[f"{side}_vertices_nm"])
+                faces = np.asarray(archive[f"{side}_faces"])
+                selected = np.asarray(archive[f"{side}_selected_vertex_indices"], dtype=np.int64)
+                distances = np.asarray(archive[f"{side}_selected_distances_nm"], dtype=float)
+                if selected.ndim != 1 or distances.ndim != 1 or len(selected) != len(distances):
+                    return False
+                if np.any(selected < 0) or np.any(selected >= len(vertices)):
+                    return False
+                if "{}_status".format(side) in archive:
+                    status = str(np.asarray(archive[f"{side}_status"]).item())
+                else:
+                    # Older archives did not record status explicitly.
+                    status = "ok" if len(vertices) and len(faces) else "mesh unavailable or empty"
+                if status not in ("ok", "mesh unavailable or empty"):
+                    return False
+                summary[f"{side}_status"] = status
+                if status == "ok":
+                    summary[f"{side}_vertices_in_box"] = len(selected)
+                for vertex_index, distance in zip(selected, distances):
+                    vertex = vertices[vertex_index]
+                    restored_rows.append({
+                        "row_index": row_index,
+                        "synapse_id": synapse_id,
+                        "side": side,
+                        "neuron_root_id": synapse.get(root_col, np.nan),
+                        "mesh_vertex_index": int(vertex_index),
+                        "x_nm": float(vertex[0]),
+                        "y_nm": float(vertex[1]),
+                        "z_nm": float(vertex[2]),
+                        "astrocyte_surface_distance_nm": float(distance),
+                    })
+            vertex_rows.extend(restored_rows)
+            return True
+    except (OSError, ValueError, KeyError, EOFError):
+        return False
+
+
 def generate_candidate_dataframes(
     client: Any,
     seg_vol: Any,
@@ -234,13 +291,14 @@ def generate_candidate_dataframes(
     use_query_cache: bool = True,
     mesh_fetch_workers: int = 2,
     deduplicate_chunk_boundaries: bool = False,
+    resume_from_checkpoints: bool = True,
 ):
     """Generate and save candidate data for one astrocyte.
 
-    ``query_cache_distance_nm`` sets the extent of the query cache.
-    ``mesh_fetch_workers`` controls the bounded pre/post fetch experiment.
-    ``deduplicate_chunk_boundaries=False`` suppresses CloudVolume's warning
-    for variable layered Draco meshes, for which deduplication is unsupported.
+    Completed per-synapse NPZ archives are used as checkpoints by default.
+    On rerun, archives matching the current synapse position and fetch box are
+    loaded and their distance rows restored; incomplete or mismatched archives
+    are recomputed. Final CSVs are rebuilt from both resumed and new results.
     """
     if cfg.astro_id is None:
         raise ValueError("Set cfg.astro_id to one astrocyte before running")
@@ -308,6 +366,7 @@ def generate_candidate_dataframes(
     total_candidates = len(candidates)
     summaries: list[dict[str, Any]] = []
     vertex_rows: list[dict[str, Any]] = []
+    resumed_count = 0
     for row_index, (_, synapse) in enumerate(candidates.iterrows()):
         synapse_number = row_index + 1
         report_synapse = (
@@ -348,6 +407,20 @@ def generate_candidate_dataframes(
             "bbox_nm": bbox_nm.astype(np.float64),
         }
 
+        if resume_from_checkpoints and os.path.exists(mesh_file):
+            if _restore_checkpoint(
+                mesh_file, position_nm, bbox_nm, summary, row_index,
+                synapse_id, synapse, vertex_rows,
+            ):
+                summaries.append(summary)
+                resumed_count += 1
+                if report_synapse:
+                    print(f"[checkpoint] resumed [{synapse_number}/{total_candidates}] "
+                          f"Synapse {synapse_id}")
+                continue
+            if report_synapse:
+                print(f"[checkpoint] archive invalid or stale; refetching synapse {synapse_id}")
+
         side_data: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray] | None] = {}
         all_selected_vertices = []
         fetch_jobs = []
@@ -364,9 +437,8 @@ def generate_candidate_dataframes(
                     deduplicate_chunk_boundaries=deduplicate_chunk_boundaries,
                 )
                 elapsed = time.perf_counter() - fetch_started
-                root_id = _as_valid_root_id(raw_root_id)
                 profile = {
-                    "root_id": root_id,
+                    "root_id": _as_valid_root_id(raw_root_id),
                     "seconds": elapsed,
                     "synapse_id": synapse_id,
                     "vertices": int(len(mesh_data[0])) if mesh_data is not None else 0,
@@ -385,9 +457,8 @@ def generate_candidate_dataframes(
                     deduplicate_chunk_boundaries=deduplicate_chunk_boundaries,
                 )
                 elapsed = time.perf_counter() - fetch_started
-                root_id = _as_valid_root_id(raw_root_id)
                 profile = {
-                    "root_id": root_id,
+                    "root_id": _as_valid_root_id(raw_root_id),
                     "seconds": elapsed,
                     "synapse_id": synapse_id,
                     "vertices": int(len(mesh_data[0])) if mesh_data is not None else 0,
@@ -398,7 +469,6 @@ def generate_candidate_dataframes(
                 }
                 return side, mesh_data, elapsed, profile
 
-            from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=mesh_fetch_workers) as executor:
                 for side, mesh_data, elapsed, profile in executor.map(fetch_side, fetch_jobs):
                     fetch_results[side] = (mesh_data, elapsed, profile)
@@ -424,6 +494,7 @@ def generate_candidate_dataframes(
                 archive[f"{side}_faces"] = np.empty((0, 3), dtype=np.int32)
                 archive[f"{side}_selected_vertex_indices"] = np.empty(0, dtype=np.int64)
                 archive[f"{side}_selected_distances_nm"] = np.empty(0, dtype=np.float32)
+                archive[f"{side}_status"] = np.asarray("mesh unavailable or empty")
                 continue
 
             mesh_vertices_nm, mesh_faces = mesh_data
@@ -437,6 +508,7 @@ def generate_candidate_dataframes(
             archive[f"{side}_vertices_nm"] = mesh_vertices_nm
             archive[f"{side}_faces"] = mesh_faces
             archive[f"{side}_selected_vertex_indices"] = selected_indices.astype(np.int64)
+            archive[f"{side}_status"] = np.asarray("ok")
 
         if report_synapse:
             print(f"[mesh-fetch-pair] synapse={synapse_id} workers={mesh_fetch_workers} "
@@ -487,6 +559,7 @@ def generate_candidate_dataframes(
             print(f"[{synapse_number}/{total_candidates}] Synapse {synapse_id}: "
                   f"pre={summary['pre_status']}, post={summary['post_status']}")
 
+    print(f"Checkpoint resume: restored {resumed_count:,}/{total_candidates:,} synapses")
     for side, profiles in fetch_profiles.items():
         durations = np.asarray([item["seconds"] for item in profiles], dtype=float)
         valid_roots = [item["root_id"] for item in profiles if item["root_id"] is not None]
