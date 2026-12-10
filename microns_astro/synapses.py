@@ -64,7 +64,6 @@ def query_candidate_synapses(
     )
     bbox_min_nm = astro_vertices_nm.min(axis=0) - contact_candidate_distance_nm
     bbox_max_nm = astro_vertices_nm.max(axis=0) + contact_candidate_distance_nm
-
     metadata = client.materialize.get_table_metadata(
         table_name, version=cfg.datastack_version
     )
@@ -281,9 +280,16 @@ def generate_candidate_dataframes(
     if max_synapses is not None:
         candidates = candidates.iloc[:max_synapses].copy()
 
+    total_candidates = len(candidates)
     summaries: list[dict[str, Any]] = []
     vertex_rows: list[dict[str, Any]] = []
     for row_index, (_, synapse) in enumerate(candidates.iterrows()):
+        synapse_number = row_index + 1
+        report_synapse = (
+            synapse_number == 1
+            or synapse_number % 25 == 0
+            or synapse_number == total_candidates
+        )
         position_nm = synapse.loc[list(POSITION_COLUMNS)].to_numpy(dtype=float)
         bbox_nm = np.stack([position_nm - radius_nm, position_nm + radius_nm])
         source_id = synapse.get("id", synapse.get("synapse_id", row_index))
@@ -319,9 +325,6 @@ def generate_candidate_dataframes(
 
         side_data: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray] | None] = {}
         all_selected_vertices = []
-
-        # Fetch pre and post concurrently for this synapse. Worker count is bounded;
-        # this is intentionally only a two-request experiment, not cross-synapse fanout.
         fetch_jobs = []
         for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
             raw_root_id = synapse.get(root_col)
@@ -379,12 +382,13 @@ def generate_candidate_dataframes(
         for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
             mesh_data, fetch_elapsed, profile = fetch_results[side]
             fetch_profiles[side].append(profile)
-            print(
-                f"[mesh-fetch] synapse={synapse_id} side={side} root={profile['root_id']} "
-                f"bbox_nm={2 * radius_nm:g}^3 elapsed={fetch_elapsed:.3f}s "
-                f"status={profile['status']} vertices={profile['vertices']:,} "
-                f"faces={profile['faces']:,} arrays={profile['array_bytes']:,}B"
-            )
+            if report_synapse:
+                print(
+                    f"[mesh-fetch] synapse={synapse_id} side={side} root={profile['root_id']} "
+                    f"bbox_nm={2 * radius_nm:g}^3 elapsed={fetch_elapsed:.3f}s "
+                    f"status={profile['status']} vertices={profile['vertices']:,} "
+                    f"faces={profile['faces']:,} arrays={profile['array_bytes']:,}B"
+                )
 
             if mesh_data is None:
                 side_data[side] = None
@@ -407,8 +411,9 @@ def generate_candidate_dataframes(
             archive[f"{side}_faces"] = mesh_faces
             archive[f"{side}_selected_vertex_indices"] = selected_indices.astype(np.int64)
 
-        print(f"[mesh-fetch-pair] synapse={synapse_id} workers={mesh_fetch_workers} "
-              f"elapsed={pair_elapsed:.3f}s")
+        if report_synapse:
+            print(f"[mesh-fetch-pair] synapse={synapse_id} workers={mesh_fetch_workers} "
+                  f"elapsed={pair_elapsed:.3f}s")
 
         distance_started = time.perf_counter()
         if all_selected_vertices:
@@ -451,8 +456,9 @@ def generate_candidate_dataframes(
         np.savez_compressed(mesh_file, **archive)
         timings["archive_write"] += time.perf_counter() - archive_started
         summaries.append(summary)
-        print(f"[{row_index + 1}/{len(candidates)}] Synapse {synapse_id}: "
-              f"pre={summary['pre_status']}, post={summary['post_status']}")
+        if report_synapse:
+            print(f"[{synapse_number}/{total_candidates}] Synapse {synapse_id}: "
+                  f"pre={summary['pre_status']}, post={summary['post_status']}")
 
     for side, profiles in fetch_profiles.items():
         durations = np.asarray([item["seconds"] for item in profiles], dtype=float)
