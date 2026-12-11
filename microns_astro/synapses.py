@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import os
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -108,20 +110,35 @@ def query_candidate_synapses(
     return synapses.loc[np.isfinite(distances)].reset_index(drop=True)
 
 
-def fetch_mesh_in_box(seg_vol: Any, root_id: Any, bbox_nm: np.ndarray,
-                      voxel_resolution_nm: np.ndarray):
-    """Fetch one neuron mesh near a synapse; return vertices_nm, faces or None."""
+def fetch_mesh_in_box(
+    seg_vol: Any,
+    root_id: Any,
+    bbox_nm: np.ndarray,
+    voxel_resolution_nm: np.ndarray,
+    deduplicate_chunk_boundaries: bool = False,
+):
+    """Fetch one neuron mesh near a synapse.
+
+    ``deduplicate_chunk_boundaries=False`` avoids CloudVolume's warning for
+    variable layered Draco meshes, where boundary deduplication is unsupported.
+    """
     try:
         root_id = int(root_id)
     except (TypeError, ValueError, OverflowError):
         return None
     if root_id == 0:
         return None
+
     bbox_vox_min = np.floor(bbox_nm[0] / voxel_resolution_nm).astype(np.int64)
     bbox_vox_max = np.ceil(bbox_nm[1] / voxel_resolution_nm).astype(np.int64)
     cloud_bbox = bbox_vox_min.tolist() + bbox_vox_max.tolist()
     try:
-        mesh = seg_vol.mesh.get(root_id, bounding_box=cloud_bbox, fuse=True)
+        mesh = seg_vol.mesh.get(
+            root_id,
+            bounding_box=cloud_bbox,
+            fuse=True,
+            deduplicate_chunk_boundaries=deduplicate_chunk_boundaries,
+        )
         if isinstance(mesh, dict):
             mesh = mesh.get(root_id)
     except Exception as exc:
@@ -195,6 +212,72 @@ def _query_cache_path(output_dir: str, cfg: Any, table_name: str,
     )
 
 
+def _as_valid_root_id(value: Any) -> int | None:
+    """Normalize a root ID for profiling and repetition counts."""
+    try:
+        root_id = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return root_id if root_id != 0 else None
+
+
+def _restore_checkpoint(
+    mesh_file: str,
+    position_nm: np.ndarray,
+    bbox_nm: np.ndarray,
+    summary: dict[str, Any],
+    row_index: int,
+    synapse_id: str,
+    synapse: pd.Series,
+    vertex_rows: list[dict[str, Any]],
+) -> bool:
+    """Restore a completed synapse archive if its geometry matches this run."""
+    try:
+        with np.load(mesh_file, allow_pickle=False) as archive:
+            if not np.array_equal(archive["synapse_position_nm"], position_nm):
+                return False
+            if not np.array_equal(archive["bbox_nm"], bbox_nm):
+                return False
+
+            restored_rows: list[dict[str, Any]] = []
+            for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
+                vertices = np.asarray(archive[f"{side}_vertices_nm"])
+                faces = np.asarray(archive[f"{side}_faces"])
+                selected = np.asarray(archive[f"{side}_selected_vertex_indices"], dtype=np.int64)
+                distances = np.asarray(archive[f"{side}_selected_distances_nm"], dtype=float)
+                if selected.ndim != 1 or distances.ndim != 1 or len(selected) != len(distances):
+                    return False
+                if np.any(selected < 0) or np.any(selected >= len(vertices)):
+                    return False
+                if "{}_status".format(side) in archive:
+                    status = str(np.asarray(archive[f"{side}_status"]).item())
+                else:
+                    # Older archives did not record status explicitly.
+                    status = "ok" if len(vertices) and len(faces) else "mesh unavailable or empty"
+                if status not in ("ok", "mesh unavailable or empty"):
+                    return False
+                summary[f"{side}_status"] = status
+                if status == "ok":
+                    summary[f"{side}_vertices_in_box"] = len(selected)
+                for vertex_index, distance in zip(selected, distances):
+                    vertex = vertices[vertex_index]
+                    restored_rows.append({
+                        "row_index": row_index,
+                        "synapse_id": synapse_id,
+                        "side": side,
+                        "neuron_root_id": synapse.get(root_col, np.nan),
+                        "mesh_vertex_index": int(vertex_index),
+                        "x_nm": float(vertex[0]),
+                        "y_nm": float(vertex[1]),
+                        "z_nm": float(vertex[2]),
+                        "astrocyte_surface_distance_nm": float(distance),
+                    })
+            vertex_rows.extend(restored_rows)
+            return True
+    except (OSError, ValueError, KeyError, EOFError):
+        return False
+
+
 def generate_candidate_dataframes(
     client: Any,
     seg_vol: Any,
@@ -206,18 +289,23 @@ def generate_candidate_dataframes(
     table_name: str = "synapses_pni_2",
     query_cache_distance_nm: float | None = None,
     use_query_cache: bool = True,
+    mesh_fetch_workers: int = 2,
+    deduplicate_chunk_boundaries: bool = False,
+    resume_from_checkpoints: bool = True,
 ):
-    """Generate and save summary and per-vertex CSV data for one astrocyte.
+    """Generate and save candidate data for one astrocyte.
 
-    ``query_cache_distance_nm`` sets the extent of the spatial query/cache.
-    Set it to the largest candidate distance you expect to test, then smaller
-    ``contact_candidate_distance_nm`` values filter the cached rows locally.
-    Returns ``(summary_df, vertices_df)``.
+    Completed per-synapse NPZ archives are used as checkpoints by default.
+    On rerun, archives matching the current synapse position and fetch box are
+    loaded and their distance rows restored; incomplete or mismatched archives
+    are recomputed. Final CSVs are rebuilt from both resumed and new results.
     """
     if cfg.astro_id is None:
         raise ValueError("Set cfg.astro_id to one astrocyte before running")
     if radius_nm <= 0 or contact_candidate_distance_nm <= 0:
         raise ValueError("radius_nm and contact_candidate_distance_nm must be positive")
+    if mesh_fetch_workers < 1:
+        raise ValueError("mesh_fetch_workers must be positive")
     if query_cache_distance_nm is None:
         query_cache_distance_nm = contact_candidate_distance_nm
     if query_cache_distance_nm < contact_candidate_distance_nm:
@@ -231,11 +319,11 @@ def generate_candidate_dataframes(
     os.makedirs(output_dir, exist_ok=True)
     mesh_cache_dir = os.path.join(output_dir, "local_meshes")
     os.makedirs(mesh_cache_dir, exist_ok=True)
-    timings = {"query": 0.0, "mesh_fetch": 0.0, "distance": 0.0,
-               "archive_write": 0.0, "csv_write": 0.0}
+    timings = {"query": 0.0, "mesh_fetch": 0.0, "mesh_select": 0.0,
+               "distance": 0.0, "archive_write": 0.0, "csv_write": 0.0}
+    fetch_profiles: dict[str, list[dict[str, Any]]] = {"pre": [], "post": []}
 
     astro_vertices_nm, astro_faces = load_astrocyte_mesh(seg_vol, cfg)
-    # Build once and reuse for every synapse and both neuron sides.
     distance_query = SurfaceDistanceQuery(astro_vertices_nm, astro_faces)
     _, _, astro_vertices_vox = fetch_mesh_bbox_fast(seg_vol, cfg, cfg.astro_id)
     voxel_resolution_nm = np.asarray(seg_vol.meta.resolution(cfg.mip), dtype=float)
@@ -275,9 +363,17 @@ def generate_candidate_dataframes(
     if max_synapses is not None:
         candidates = candidates.iloc[:max_synapses].copy()
 
+    total_candidates = len(candidates)
     summaries: list[dict[str, Any]] = []
     vertex_rows: list[dict[str, Any]] = []
+    resumed_count = 0
     for row_index, (_, synapse) in enumerate(candidates.iterrows()):
+        synapse_number = row_index + 1
+        report_synapse = (
+            synapse_number == 1
+            or synapse_number % 25 == 0
+            or synapse_number == total_candidates
+        )
         position_nm = synapse.loc[list(POSITION_COLUMNS)].to_numpy(dtype=float)
         bbox_nm = np.stack([position_nm - radius_nm, position_nm + radius_nm])
         source_id = synapse.get("id", synapse.get("synapse_id", row_index))
@@ -311,13 +407,86 @@ def generate_candidate_dataframes(
             "bbox_nm": bbox_nm.astype(np.float64),
         }
 
+        if resume_from_checkpoints and os.path.exists(mesh_file):
+            if _restore_checkpoint(
+                mesh_file, position_nm, bbox_nm, summary, row_index,
+                synapse_id, synapse, vertex_rows,
+            ):
+                summaries.append(summary)
+                resumed_count += 1
+                if report_synapse:
+                    print(f"[checkpoint] resumed [{synapse_number}/{total_candidates}] "
+                          f"Synapse {synapse_id}")
+                continue
+            if report_synapse:
+                print(f"[checkpoint] archive invalid or stale; refetching synapse {synapse_id}")
+
         side_data: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray] | None] = {}
         all_selected_vertices = []
-        fetch_started = time.perf_counter()
+        fetch_jobs = []
         for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
-            mesh_data = fetch_mesh_in_box(
-                seg_vol, synapse.get(root_col), bbox_nm, voxel_resolution_nm
-            )
+            fetch_jobs.append((side, root_col, synapse.get(root_col)))
+
+        pair_fetch_started = time.perf_counter()
+        fetch_results: dict[str, tuple[Any, float, dict[str, Any]]] = {}
+        if mesh_fetch_workers == 1:
+            for side, root_col, raw_root_id in fetch_jobs:
+                fetch_started = time.perf_counter()
+                mesh_data = fetch_mesh_in_box(
+                    seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm,
+                    deduplicate_chunk_boundaries=deduplicate_chunk_boundaries,
+                )
+                elapsed = time.perf_counter() - fetch_started
+                profile = {
+                    "root_id": _as_valid_root_id(raw_root_id),
+                    "seconds": elapsed,
+                    "synapse_id": synapse_id,
+                    "vertices": int(len(mesh_data[0])) if mesh_data is not None else 0,
+                    "faces": int(len(mesh_data[1])) if mesh_data is not None else 0,
+                    "array_bytes": int(mesh_data[0].nbytes + mesh_data[1].nbytes)
+                    if mesh_data is not None else 0,
+                    "status": "ok" if mesh_data is not None else "unavailable_or_invalid",
+                }
+                fetch_results[side] = (mesh_data, elapsed, profile)
+        else:
+            def fetch_side(job):
+                side, root_col, raw_root_id = job
+                fetch_started = time.perf_counter()
+                mesh_data = fetch_mesh_in_box(
+                    seg_vol, raw_root_id, bbox_nm, voxel_resolution_nm,
+                    deduplicate_chunk_boundaries=deduplicate_chunk_boundaries,
+                )
+                elapsed = time.perf_counter() - fetch_started
+                profile = {
+                    "root_id": _as_valid_root_id(raw_root_id),
+                    "seconds": elapsed,
+                    "synapse_id": synapse_id,
+                    "vertices": int(len(mesh_data[0])) if mesh_data is not None else 0,
+                    "faces": int(len(mesh_data[1])) if mesh_data is not None else 0,
+                    "array_bytes": int(mesh_data[0].nbytes + mesh_data[1].nbytes)
+                    if mesh_data is not None else 0,
+                    "status": "ok" if mesh_data is not None else "unavailable_or_invalid",
+                }
+                return side, mesh_data, elapsed, profile
+
+            with ThreadPoolExecutor(max_workers=mesh_fetch_workers) as executor:
+                for side, mesh_data, elapsed, profile in executor.map(fetch_side, fetch_jobs):
+                    fetch_results[side] = (mesh_data, elapsed, profile)
+
+        pair_elapsed = time.perf_counter() - pair_fetch_started
+        timings["mesh_fetch"] += pair_elapsed
+
+        for side, root_col in (("pre", "pre_pt_root_id"), ("post", "post_pt_root_id")):
+            mesh_data, fetch_elapsed, profile = fetch_results[side]
+            fetch_profiles[side].append(profile)
+            if report_synapse:
+                print(
+                    f"[mesh-fetch] synapse={synapse_id} side={side} root={profile['root_id']} "
+                    f"bbox_nm={2 * radius_nm:g}^3 elapsed={fetch_elapsed:.3f}s "
+                    f"status={profile['status']} vertices={profile['vertices']:,} "
+                    f"faces={profile['faces']:,} arrays={profile['array_bytes']:,}B"
+                )
+
             if mesh_data is None:
                 side_data[side] = None
                 summary[f"{side}_status"] = "mesh unavailable or empty"
@@ -325,17 +494,25 @@ def generate_candidate_dataframes(
                 archive[f"{side}_faces"] = np.empty((0, 3), dtype=np.int32)
                 archive[f"{side}_selected_vertex_indices"] = np.empty(0, dtype=np.int64)
                 archive[f"{side}_selected_distances_nm"] = np.empty(0, dtype=np.float32)
+                archive[f"{side}_status"] = np.asarray("mesh unavailable or empty")
                 continue
+
             mesh_vertices_nm, mesh_faces = mesh_data
+            selection_started = time.perf_counter()
             inside = np.all((mesh_vertices_nm >= bbox_nm[0]) &
                             (mesh_vertices_nm <= bbox_nm[1]), axis=1)
             selected_indices = np.flatnonzero(inside)
+            timings["mesh_select"] += time.perf_counter() - selection_started
             side_data[side] = (mesh_vertices_nm, mesh_faces, selected_indices)
             all_selected_vertices.append(mesh_vertices_nm[selected_indices])
             archive[f"{side}_vertices_nm"] = mesh_vertices_nm
             archive[f"{side}_faces"] = mesh_faces
             archive[f"{side}_selected_vertex_indices"] = selected_indices.astype(np.int64)
-        timings["mesh_fetch"] += time.perf_counter() - fetch_started
+            archive[f"{side}_status"] = np.asarray("ok")
+
+        if report_synapse:
+            print(f"[mesh-fetch-pair] synapse={synapse_id} workers={mesh_fetch_workers} "
+                  f"elapsed={pair_elapsed:.3f}s")
 
         distance_started = time.perf_counter()
         if all_selected_vertices:
@@ -378,8 +555,28 @@ def generate_candidate_dataframes(
         np.savez_compressed(mesh_file, **archive)
         timings["archive_write"] += time.perf_counter() - archive_started
         summaries.append(summary)
-        print(f"[{row_index + 1}/{len(candidates)}] Synapse {synapse_id}: "
-              f"pre={summary['pre_status']}, post={summary['post_status']}")
+        if report_synapse:
+            print(f"[{synapse_number}/{total_candidates}] Synapse {synapse_id}: "
+                  f"pre={summary['pre_status']}, post={summary['post_status']}")
+
+    print(f"Checkpoint resume: restored {resumed_count:,}/{total_candidates:,} synapses")
+    for side, profiles in fetch_profiles.items():
+        durations = np.asarray([item["seconds"] for item in profiles], dtype=float)
+        valid_roots = [item["root_id"] for item in profiles if item["root_id"] is not None]
+        root_counts = Counter(valid_roots)
+        repeated = {root: count for root, count in root_counts.items() if count > 1}
+        successful = [item for item in profiles if item["status"] == "ok"]
+        total_bytes = sum(item["array_bytes"] for item in profiles)
+        if len(durations):
+            print(
+                f"[mesh-fetch-summary] workers={mesh_fetch_workers} side={side} "
+                f"requests={len(profiles)} ok={len(successful)} time={durations.sum():.2f}s "
+                f"median={np.median(durations):.3f}s max={durations.max():.3f}s "
+                f"vertices={sum(item['vertices'] for item in profiles):,} "
+                f"faces={sum(item['faces'] for item in profiles):,} "
+                f"arrays={total_bytes:,}B unique_roots={len(root_counts)} "
+                f"repeated_roots={repeated}"
+            )
 
     summary_df = pd.DataFrame(summaries)
     vertices_df = pd.DataFrame(vertex_rows, columns=[
