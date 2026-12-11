@@ -17,6 +17,7 @@ MESH_FETCH_WORKERS = 2
 # This mesh layer uses variable layered Draco meshes, for which CloudVolume
 # does not support chunk-boundary deduplication and otherwise emits a warning.
 MESH_DEDUPLICATE_CHUNK_BOUNDARIES = False
+RESUME_FROM_CHECKPOINTS = True
 
 
 def main():
@@ -41,6 +42,7 @@ def main():
         table_name=SYNAPSE_TABLE,
         mesh_fetch_workers=MESH_FETCH_WORKERS,
         deduplicate_chunk_boundaries=MESH_DEDUPLICATE_CHUNK_BOUNDARIES,
+        resume_from_checkpoints=RESUME_FROM_CHECKPOINTS
     )
 
 
